@@ -7,7 +7,6 @@ import android.view.ViewGroup
 import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -97,7 +96,7 @@ fun ReelForgeApp() {
         sharedDownloadUrl = cleaned
         selectedTab = 1
         scope.launch {
-            snackbarHostState.showSnackbar("Sent to Downloader: $cleaned")
+            snackbarHostState.showSnackbar("Sent to Cloudinary: $cleaned")
         }
     }
 
@@ -122,10 +121,10 @@ fun ReelForgeApp() {
                     icon = {
                         Icon(
                             imageVector = Icons.Default.Download,
-                            contentDescription = "Downloader"
+                            contentDescription = "Cloudinary"
                         )
                     },
-                    label = { Text("Downloader") }
+                    label = { Text("Cloudinary") }
                 )
             }
         }
@@ -404,7 +403,7 @@ fun DownloaderTabScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        TopAppBar(title = { Text("ReelForge Downloader") })
+        TopAppBar(title = { Text("Cloudinary") })
 
         OutlinedTextField(
             value = urlInput,
@@ -422,7 +421,7 @@ fun DownloaderTabScreen(
             onClick = {
                 val target = normalizeUrlInput(urlInput)
                 if (target.isNotBlank()) {
-                    statusMessage = "Queued for download analysis: $target"
+                    statusMessage = "Queued for Cloudinary download analysis: $target"
                 } else {
                     statusMessage = "Enter a valid URL first."
                 }
