@@ -1,10 +1,15 @@
 package com.example.reelforge
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.view.ViewGroup
 import android.webkit.DownloadListener
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -66,6 +71,10 @@ import com.example.videodownloader.VideoDownloaderEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.DataOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 private const val DEFAULT_HOME_URL = "https://www.google.com"
 private const val DESKTOP_USER_AGENT =
@@ -400,6 +409,8 @@ fun DownloaderTabScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var urlInput by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var cloudName by remember { mutableStateOf("") }
+    var uploadPreset by remember { mutableStateOf("") }
     var isProcessing by remember { mutableStateOf(false) }
     var statusMessage by remember {
         mutableStateOf("Paste a link or tap 'Download Page' inside the Browser tab.")
@@ -412,7 +423,7 @@ fun DownloaderTabScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         TopAppBar(title = { Text("Cloudinary") })
 
@@ -429,6 +440,30 @@ fun DownloaderTabScreen(
             singleLine = true
         )
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = cloudName,
+                onValueChange = { cloudName = it.trim() },
+                modifier = Modifier.weight(1f),
+                enabled = !isProcessing,
+                label = { Text("Cloud Name") },
+                placeholder = { Text("optional") },
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = uploadPreset,
+                onValueChange = { uploadPreset = it.trim() },
+                modifier = Modifier.weight(1f),
+                enabled = !isProcessing,
+                label = { Text("Upload Preset") },
+                placeholder = { Text("unsigned") },
+                singleLine = true
+            )
+        }
+
         Button(
             onClick = {
                 val target = normalizeUrlInput(urlInput)
@@ -443,11 +478,36 @@ fun DownloaderTabScreen(
                         val analysisResult = withContext(Dispatchers.IO) {
                             linkAnalyzer.analyze(target)
                         }
-                        statusMessage = "Analysis: $analysisResult — starting download..."
-                        val downloadResult = withContext(Dispatchers.IO) {
-                            downloaderEngine.download(analysisResult.toString())
+                        val resolvedUrl = analysisResult.toString().ifBlank { target }
+                        var finalDownloadUrl = resolvedUrl
+
+                        if (cloudName.isNotBlank() && uploadPreset.isNotBlank()) {
+                            statusMessage = "Pushing to Cloudinary ($cloudName)..."
+                            val uploadedUrl = withContext(Dispatchers.IO) {
+                                pushRemoteUrlToCloudinary(
+                                    cloudName = cloudName,
+                                    uploadPreset = uploadPreset,
+                                    remoteFileUrl = resolvedUrl
+                                )
+                            }
+                            if (!uploadedUrl.isNullOrBlank()) {
+                                finalDownloadUrl = uploadedUrl
+                            }
                         }
-                        statusMessage = "Completed: $downloadResult"
+
+                        statusMessage = "Starting download via VideoDownloaderEngine..."
+                        val engineResult = withContext(Dispatchers.IO) {
+                            downloaderEngine.download(finalDownloadUrl)
+                        }
+                        val downloadId = enqueueDownloadManager(
+                            context = context,
+                            downloadUrl = finalDownloadUrl
+                        )
+                        statusMessage = if (downloadId != null) {
+                            "Queued ($downloadId) & Cloudinary ready: $finalDownloadUrl ($engineResult)"
+                        } else {
+                            "Engine result: $engineResult — URL: $finalDownloadUrl"
+                        }
                     } catch (e: Exception) {
                         statusMessage = "Error: ${e.message ?: "Failed to process URL"}"
                     } finally {
@@ -464,7 +524,7 @@ fun DownloaderTabScreen(
                 modifier = Modifier.size(18.dp)
             )
             Spacer(modifier = Modifier.width(8.dp))
-            Text(if (isProcessing) "Processing..." else "Start Download")
+            Text(if (isProcessing) "Processing..." else "Push & Download")
         }
 
         Surface(
@@ -479,6 +539,72 @@ fun DownloaderTabScreen(
             )
         }
     }
+}
+
+private fun pushRemoteUrlToCloudinary(
+    cloudName: String,
+    uploadPreset: String,
+    remoteFileUrl: String
+): String? {
+    val endpointHost = "api.cloudinary.com"
+    val endpoint = URL("https://$endpointHost/v1_1/$cloudName/auto/upload")
+    val boundary = "----ReelForgeBoundary${System.currentTimeMillis()}"
+    val connection = (endpoint.openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        connectTimeout = 20000
+        readTimeout = 30000
+        setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+    }
+
+    return try {
+        DataOutputStream(connection.outputStream).use { out ->
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"upload_preset\"\r\n\r\n")
+            out.writeBytes("$uploadPreset\r\n")
+
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"file\"\r\n\r\n")
+            out.writeBytes("$remoteFileUrl\r\n")
+
+            out.writeBytes("--$boundary--\r\n")
+            out.flush()
+        }
+
+        val stream = if (connection.responseCode in 200..299) {
+            connection.inputStream
+        } else {
+            connection.errorStream
+        }
+        val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        if (connection.responseCode !in 200..299) {
+            throw IllegalStateException("Cloudinary HTTP ${connection.responseCode}: $body")
+        }
+        val json = JSONObject(body)
+        json.optString("secure_url").ifBlank { json.optString("url") }.ifBlank { null }
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun enqueueDownloadManager(
+    context: Context,
+    downloadUrl: String
+): Long? {
+    val uri = Uri.parse(downloadUrl)
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return null
+
+    val fileName = URLUtil.guessFileName(downloadUrl, null, null)
+        .ifBlank { "reelforge_media_${System.currentTimeMillis()}" }
+    val request = DownloadManager.Request(uri)
+        .setTitle(fileName)
+        .setDescription("ReelForge Cloudinary Downloader")
+        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+
+    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+    return dm?.enqueue(request)
 }
 
 private fun normalizeUrlInput(raw: String): String {
