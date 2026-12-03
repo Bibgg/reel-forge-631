@@ -57,10 +57,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.videodownloader.OwnLinkAnalyzer
+import com.example.videodownloader.VideoDownloaderEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val DEFAULT_HOME_URL = "https://www.google.com"
 private const val DESKTOP_USER_AGENT =
@@ -392,10 +397,16 @@ fun DownloaderTabScreen(
     initialUrl: String,
     onUrlConsumed: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var urlInput by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var isProcessing by remember { mutableStateOf(false) }
     var statusMessage by remember {
         mutableStateOf("Paste a link or tap 'Download Page' inside the Browser tab.")
     }
+
+    val linkAnalyzer = remember { OwnLinkAnalyzer() }
+    val downloaderEngine = remember(context) { VideoDownloaderEngine(context) }
 
     Column(
         modifier = Modifier
@@ -412,6 +423,7 @@ fun DownloaderTabScreen(
                 onUrlConsumed(it)
             },
             modifier = Modifier.fillMaxWidth(),
+            enabled = !isProcessing,
             label = { Text("Media / Page URL") },
             placeholder = { Text("https://...") },
             singleLine = true
@@ -420,12 +432,30 @@ fun DownloaderTabScreen(
         Button(
             onClick = {
                 val target = normalizeUrlInput(urlInput)
-                if (target.isNotBlank()) {
-                    statusMessage = "Queued for Cloudinary download analysis: $target"
-                } else {
+                if (target.isBlank()) {
                     statusMessage = "Enter a valid URL first."
+                    return@Button
+                }
+                isProcessing = true
+                statusMessage = "Analyzing link with OwnLinkAnalyzer..."
+                scope.launch {
+                    try {
+                        val analysisResult = withContext(Dispatchers.IO) {
+                            linkAnalyzer.analyze(target)
+                        }
+                        statusMessage = "Analysis: $analysisResult — starting download..."
+                        val downloadResult = withContext(Dispatchers.IO) {
+                            downloaderEngine.download(analysisResult.toString())
+                        }
+                        statusMessage = "Completed: $downloadResult"
+                    } catch (e: Exception) {
+                        statusMessage = "Error: ${e.message ?: "Failed to process URL"}"
+                    } finally {
+                        isProcessing = false
+                    }
                 }
             },
+            enabled = !isProcessing,
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(
@@ -434,7 +464,7 @@ fun DownloaderTabScreen(
                 modifier = Modifier.size(18.dp)
             )
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Start Download")
+            Text(if (isProcessing) "Processing..." else "Start Download")
         }
 
         Surface(
