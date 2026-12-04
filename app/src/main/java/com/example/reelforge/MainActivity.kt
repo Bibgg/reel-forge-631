@@ -8,6 +8,7 @@ import android.view.ViewGroup
 import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -22,9 +23,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -33,6 +37,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -45,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -71,6 +78,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.videodownloader.OwnLinkAnalyzer
 import com.example.videodownloader.VideoDownloaderEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -80,11 +90,18 @@ import org.json.JSONTokener
 import java.io.DataOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.resume
 
 private const val DEFAULT_HOME_URL = "https://www.google.com"
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+private val MEDIA_EXTENSIONS = setOf(
+    "mp4", "m4v", "webm", "mov", "mkv",
+    "mp3", "m4a", "aac", "ogg", "flac", "wav",
+    "m3u8", "mpd"
+)
 
 // Runs inside the open page and returns a JSON array (as a string) of media URLs it can see.
 private const val MEDIA_SCRAPE_JS = """
@@ -107,6 +124,14 @@ private const val MEDIA_SCRAPE_JS = """
   return JSON.stringify(urls);
 })();
 """
+
+private data class DetectedMedia(
+    val url: String,
+    val name: String,
+    val ext: String,
+    val mime: String,
+    val isStream: Boolean
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -212,12 +237,19 @@ fun WebBrowserWithDownloaderScreen(
     var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    // In-place download analysis state (bottom sheet)
+    // Media URLs caught from the page's network traffic (VidMate-style sniffing)
+    val sniffed = remember { CopyOnWriteArrayList<String>() }
+    var sniffedCount by remember { mutableIntStateOf(0) }
+
+    // Download sheet state
     var sheetVisible by remember { mutableStateOf(false) }
     var analysisRunning by remember { mutableStateOf(false) }
     var analysisTitle by remember { mutableStateOf("Analysing") }
     var analysisMessage by remember { mutableStateOf("") }
     var analysisProgress by remember { mutableStateOf<Float?>(null) }
+    var mediaItems by remember { mutableStateOf<List<DetectedMedia>>(emptyList()) }
+    var showExtractorOption by remember { mutableStateOf(false) }
+    var currentPageUrl by remember { mutableStateOf("") }
 
     val applyUserAgent: (WebView, Boolean) -> Unit = { wv, isDesktop ->
         val baseAgent = wv.settings.userAgentString
@@ -239,10 +271,43 @@ fun WebBrowserWithDownloaderScreen(
         webViewRef?.loadUrl(target)
     }
 
-    val startPageDownload: () -> Unit = start@{
+    val runDownload: (DetectedMedia) -> Unit = go@{ item ->
+        if (analysisRunning) return@go
+        analysisRunning = true
+        analysisTitle = "Downloading"
+        analysisMessage = item.name
+        analysisProgress = null
+        scope.launch {
+            try {
+                val message = if (item.isStream) {
+                    downloadViaExtractor(appContext, item.url) { text, value ->
+                        analysisMessage = text
+                        analysisProgress = value
+                    }
+                } else {
+                    val id = VideoDownloaderEngine.enqueueDirectUrl(appContext, item.url)
+                    "Download started (ID $id): ${item.name}\n" +
+                        "Saved in your phone's AllDownloader folder. Check the notification bar."
+                }
+                analysisTitle = "Done"
+                analysisMessage = message
+                mediaItems = emptyList()
+                showExtractorOption = false
+            } catch (e: Exception) {
+                analysisTitle = "Could not download"
+                analysisMessage = e.message ?: "Failed to download this file."
+            } finally {
+                analysisRunning = false
+                analysisProgress = null
+            }
+        }
+    }
+
+    val startAnalysis: () -> Unit = start@{
         if (analysisRunning) return@start
         val wv = webViewRef
         val pageUrl = wv?.url?.takeIf { it.isNotBlank() } ?: normalizeUrlInput(addressInput)
+        currentPageUrl = pageUrl
 
         Toast.makeText(
             appContext,
@@ -252,24 +317,31 @@ fun WebBrowserWithDownloaderScreen(
         sheetVisible = true
         analysisRunning = true
         analysisTitle = "Analysing"
-        analysisMessage = "Looking for the video on this page..."
+        analysisMessage = "Looking for videos and audio on this page..."
         analysisProgress = null
+        mediaItems = emptyList()
+        showExtractorOption = false
 
         scope.launch {
             try {
-                val result = analyzeAndDownload(appContext, wv, pageUrl) { message, progress ->
-                    analysisMessage = message
-                    analysisProgress = progress
+                val found = findMedia(wv, pageUrl, sniffed.toList())
+                mediaItems = found
+                if (found.isNotEmpty()) {
+                    analysisTitle = "Select to download"
+                    analysisMessage = "${found.size} file(s) found. Tap one to save it to your phone."
+                } else {
+                    analysisTitle = "Nothing found yet"
+                    analysisMessage = "Play the video on the page first, then tap download again. " +
+                        "You can also try the site extractor."
                 }
-                analysisTitle = "Done"
-                analysisMessage = result
-                analysisProgress = 1f
+                showExtractorOption = true
             } catch (e: Exception) {
-                analysisTitle = "Could not download"
-                analysisMessage = e.message ?: "Failed to download from this page."
-                analysisProgress = 0f
+                analysisTitle = "Could not analyse"
+                analysisMessage = e.message ?: "Failed to analyse this page."
+                showExtractorOption = true
             } finally {
                 analysisRunning = false
+                analysisProgress = null
             }
         }
     }
@@ -358,7 +430,7 @@ fun WebBrowserWithDownloaderScreen(
                 }
             )
 
-            Button(onClick = startPageDownload, enabled = !analysisRunning) {
+            Button(onClick = startAnalysis, enabled = !analysisRunning) {
                 Icon(
                     imageVector = Icons.Default.Download,
                     contentDescription = null,
@@ -413,12 +485,31 @@ fun WebBrowserWithDownloaderScreen(
                                 request: WebResourceRequest?
                             ): Boolean = false
 
+                            // Called for every request the page makes; we only watch for media.
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val raw = request?.url?.toString()
+                                if (raw != null && looksLikeMediaRequest(raw)) {
+                                    val cleaned = cleanMediaUrl(raw)
+                                    if (!sniffed.contains(cleaned)) {
+                                        sniffed.add(cleaned)
+                                        while (sniffed.size > 40) sniffed.removeAt(0)
+                                        view?.post { sniffedCount = sniffed.size }
+                                    }
+                                }
+                                return super.shouldInterceptRequest(view, request)
+                            }
+
                             override fun onPageStarted(
                                 view: WebView?,
                                 url: String?,
                                 favicon: Bitmap?
                             ) {
                                 isLoading = true
+                                sniffed.clear()
+                                sniffedCount = 0
                                 url?.let {
                                     addressInput = it
                                     onUrlChanged(it)
@@ -471,17 +562,25 @@ fun WebBrowserWithDownloaderScreen(
             )
 
             FloatingActionButton(
-                onClick = startPageDownload,
+                onClick = startAnalysis,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(16.dp),
                 containerColor = Color(0xFFB71C1C),
                 contentColor = Color.White
             ) {
-                Icon(
-                    imageVector = Icons.Default.Download,
-                    contentDescription = "Download this page"
-                )
+                BadgedBox(
+                    badge = {
+                        if (sniffedCount > 0) {
+                            Badge { Text(sniffedCount.toString()) }
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = "Download from this page"
+                    )
+                }
             }
         }
     }
@@ -500,57 +599,159 @@ fun WebBrowserWithDownloaderScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     textAlign = TextAlign.Center
                 )
-                val progressValue = analysisProgress
-                if (analysisRunning && progressValue == null) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                } else {
-                    LinearProgressIndicator(
-                        progress = { (progressValue ?: 0f).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+
+                if (analysisRunning) {
+                    val progressValue = analysisProgress
+                    if (progressValue == null) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { progressValue.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
+
                 Text(
                     text = analysisMessage,
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center
                 )
+
+                if (!analysisRunning && mediaItems.isNotEmpty()) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(mediaItems) { item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (item.isStream) {
+                                            "Stream (${item.ext.uppercase()}) - saved via extractor"
+                                        } else {
+                                            "${item.mime} - .${item.ext}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                                Button(onClick = { runDownload(item) }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Download,
+                                        contentDescription = "Download",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!analysisRunning && showExtractorOption && analysisTitle != "Done") {
+                    OutlinedButton(
+                        onClick = {
+                            runDownload(
+                                DetectedMedia(
+                                    url = currentPageUrl,
+                                    name = "Whole page via site extractor",
+                                    ext = "",
+                                    mime = "",
+                                    isStream = true
+                                )
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Try site extractor for this page")
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(24.dp))
             }
         }
     }
 }
 
+private fun looksLikeMediaRequest(url: String): Boolean {
+    if (!url.startsWith("http", ignoreCase = true)) return false
+    val lower = url.lowercase()
+    if (lower.contains("googlevideo.com") || lower.contains("youtube.com")) return false
+    val path = lower.substringBefore('?').substringBefore('#')
+    val ext = path.substringAfterLast('.', "")
+    return ext in MEDIA_EXTENSIONS
+}
+
+// Some CDNs serve a video in byte-range pieces; dropping the range params gives the whole file.
+private fun cleanMediaUrl(url: String): String {
+    var cleaned = url.replace(Regex("[?&](bytestart|byteend)=[^&]*"), "")
+    if (!cleaned.contains('?') && cleaned.contains('&')) {
+        cleaned = cleaned.replaceFirst('&', '?')
+    }
+    return cleaned
+}
+
 /**
- * Analyses the open page and downloads its media to the phone:
- * 1) the URL itself is a direct file, 2) a video/audio URL is found inside the page,
- * 3) yt-dlp fallback for supported sites.
- * Returns a success message, or throws with a readable reason.
+ * Collects every media URL we can see (the page URL itself, URLs caught from network traffic,
+ * and video/audio tags read from the page), checks each one, and returns the real files.
  */
-private suspend fun analyzeAndDownload(
-    context: Context,
+private suspend fun findMedia(
     webView: WebView?,
     pageUrl: String,
+    sniffedUrls: List<String>
+): List<DetectedMedia> {
+    val candidates = LinkedHashSet<String>()
+    candidates.add(pageUrl)
+    if (webView != null) {
+        candidates.addAll(withContext(Dispatchers.Main) { scrapeMediaUrls(webView) })
+    }
+    candidates.addAll(sniffedUrls.asReversed())
+
+    val inspected = coroutineScope {
+        candidates.take(12).map { candidate ->
+            async(Dispatchers.IO) {
+                runCatching { OwnLinkAnalyzer.inspect(candidate) }.getOrNull()
+            }
+        }.awaitAll()
+    }
+
+    val seen = HashSet<String>()
+    val results = ArrayList<DetectedMedia>()
+    for (info in inspected) {
+        if (info == null || !seen.add(info.finalUrl)) continue
+        val stream = info.extension == "m3u8" || info.extension == "mpd" ||
+            info.mimeType.contains("mpegurl") || info.mimeType == "application/dash+xml"
+        results.add(
+            DetectedMedia(
+                url = info.finalUrl,
+                name = info.fileName,
+                ext = info.extension,
+                mime = info.mimeType,
+                isStream = stream
+            )
+        )
+    }
+    return results
+}
+
+private suspend fun downloadViaExtractor(
+    context: Context,
+    url: String,
     onStatus: (String, Float?) -> Unit
 ): String {
-    onStatus("Checking the link...", null)
-    val direct = withContext(Dispatchers.IO) { OwnLinkAnalyzer.inspect(pageUrl) }
-    if (direct != null) {
-        val id = VideoDownloaderEngine.enqueueDirectUrl(context, direct.finalUrl)
-        return "Download started (ID $id): ${direct.fileName}\nSaved in your phone's AllDownloader folder. Check the notification bar."
-    }
-
-    if (webView != null) {
-        onStatus("Reading the page for video links...", null)
-        val candidates = withContext(Dispatchers.Main) { scrapeMediaUrls(webView) }
-        for (candidate in candidates.take(6)) {
-            val info = withContext(Dispatchers.IO) { OwnLinkAnalyzer.inspect(candidate) } ?: continue
-            val id = VideoDownloaderEngine.enqueueDirectUrl(context, info.finalUrl)
-            return "Download started (ID $id): ${info.fileName}\nSaved in your phone's AllDownloader folder. Check the notification bar."
-        }
-    }
-
-    onStatus("Trying the site extractor...", 0f)
-    val receipt = VideoDownloaderEngine.downloadWithPythonWorker(context, pageUrl) { value, _, line ->
+    onStatus("Starting the site extractor...", 0f)
+    val receipt = VideoDownloaderEngine.downloadWithPythonWorker(context, url) { value, _, line ->
         onStatus(if (line.isNotBlank()) line.take(120) else "Downloading...", value.coerceIn(0f, 1f))
     }
     return "Download complete!\n${receipt.fileName}\nSaved in ${receipt.savedLocation}"
