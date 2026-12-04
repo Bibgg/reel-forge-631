@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -407,6 +408,7 @@ fun DownloaderTabScreen(
     var cloudName by remember { mutableStateOf("") }
     var uploadPreset by remember { mutableStateOf("") }
     var isProcessing by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(0f) }
     var statusMessage by remember {
         mutableStateOf("Paste a link or tap 'Download Page' inside the Browser tab.")
     }
@@ -460,39 +462,51 @@ fun DownloaderTabScreen(
             onClick = {
                 val target = normalizeUrlInput(urlInput)
                 isProcessing = true
-                statusMessage = "Analyzing link with OwnLinkAnalyzer..."
+                progress = 0f
+                statusMessage = "Checking link..."
                 scope.launch {
                     try {
                         val info = withContext(Dispatchers.IO) {
                             OwnLinkAnalyzer.inspect(target)
                         }
-                        if (info == null) {
-                            statusMessage = "This is a web page, not a direct file link. " +
-                                "Open the actual file/video link and try again."
-                            return@launch
-                        }
-                        var finalDownloadUrl = info.finalUrl
 
-                        if (cloudName.isNotBlank() && uploadPreset.isNotBlank()) {
-                            statusMessage = "Pushing to Cloudinary ($cloudName)..."
-                            val uploadedUrl = withContext(Dispatchers.IO) {
-                                pushRemoteUrlToCloudinary(
-                                    cloudName = cloudName,
-                                    uploadPreset = uploadPreset,
-                                    remoteFileUrl = finalDownloadUrl
-                                )
-                            }
-                            if (!uploadedUrl.isNullOrBlank()) {
-                                finalDownloadUrl = uploadedUrl
-                            }
-                        }
+                        if (info != null) {
+                            // Direct file link -> Android DownloadManager
+                            var finalDownloadUrl = info.finalUrl
 
-                        statusMessage = "Starting download..."
-                        val downloadId = VideoDownloaderEngine.enqueueDirectUrl(
-                            context,
-                            finalDownloadUrl
-                        )
-                        statusMessage = "Download queued ($downloadId): ${info.fileName}"
+                            if (cloudName.isNotBlank() && uploadPreset.isNotBlank()) {
+                                statusMessage = "Pushing to Cloudinary ($cloudName)..."
+                                val uploadedUrl = withContext(Dispatchers.IO) {
+                                    pushRemoteUrlToCloudinary(
+                                        cloudName = cloudName,
+                                        uploadPreset = uploadPreset,
+                                        remoteFileUrl = finalDownloadUrl
+                                    )
+                                }
+                                if (!uploadedUrl.isNullOrBlank()) {
+                                    finalDownloadUrl = uploadedUrl
+                                }
+                            }
+
+                            val downloadId = VideoDownloaderEngine.enqueueDirectUrl(
+                                context,
+                                finalDownloadUrl
+                            )
+                            statusMessage = "Download started (ID $downloadId): ${info.fileName}. " +
+                                "Check the notification bar; it saves in your phone's Downloads/Movies/Music > AllDownloader folder."
+                        } else {
+                            // Normal web page link -> yt-dlp finds the media and saves it to the phone
+                            statusMessage = "Searching for downloadable media on this page..."
+                            val receipt = VideoDownloaderEngine.downloadWithPythonWorker(
+                                context,
+                                target
+                            ) { value, _, line ->
+                                progress = value.coerceIn(0f, 1f)
+                                if (line.isNotBlank()) statusMessage = line.take(150)
+                            }
+                            progress = 1f
+                            statusMessage = "Download complete! ${receipt.fileName} saved in ${receipt.savedLocation}"
+                        }
                     } catch (e: Exception) {
                         statusMessage = "Error: ${e.message ?: "Failed to process URL"}"
                     } finally {
@@ -510,6 +524,13 @@ fun DownloaderTabScreen(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(if (isProcessing) "Processing..." else "Push & Download")
+        }
+
+        if (isProcessing) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         Surface(
