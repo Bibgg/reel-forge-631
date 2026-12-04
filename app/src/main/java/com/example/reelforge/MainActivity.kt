@@ -1,15 +1,10 @@
 package com.example.reelforge
 
 import android.annotation.SuppressLint
-import android.app.DownloadManager
-import android.content.Context
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
 import android.view.ViewGroup
 import android.webkit.DownloadListener
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -416,9 +411,6 @@ fun DownloaderTabScreen(
         mutableStateOf("Paste a link or tap 'Download Page' inside the Browser tab.")
     }
 
-    val linkAnalyzer = remember { OwnLinkAnalyzer() }
-    val downloaderEngine = remember(context) { VideoDownloaderEngine(context) }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -467,19 +459,19 @@ fun DownloaderTabScreen(
         Button(
             onClick = {
                 val target = normalizeUrlInput(urlInput)
-                if (target.isBlank()) {
-                    statusMessage = "Enter a valid URL first."
-                    return@Button
-                }
                 isProcessing = true
                 statusMessage = "Analyzing link with OwnLinkAnalyzer..."
                 scope.launch {
                     try {
-                        val analysisResult = withContext(Dispatchers.IO) {
-                            linkAnalyzer.analyze(target)
+                        val info = withContext(Dispatchers.IO) {
+                            OwnLinkAnalyzer.inspect(target)
                         }
-                        val resolvedUrl = analysisResult.toString().ifBlank { target }
-                        var finalDownloadUrl = resolvedUrl
+                        if (info == null) {
+                            statusMessage = "This is a web page, not a direct file link. " +
+                                "Open the actual file/video link and try again."
+                            return@launch
+                        }
+                        var finalDownloadUrl = info.finalUrl
 
                         if (cloudName.isNotBlank() && uploadPreset.isNotBlank()) {
                             statusMessage = "Pushing to Cloudinary ($cloudName)..."
@@ -487,7 +479,7 @@ fun DownloaderTabScreen(
                                 pushRemoteUrlToCloudinary(
                                     cloudName = cloudName,
                                     uploadPreset = uploadPreset,
-                                    remoteFileUrl = resolvedUrl
+                                    remoteFileUrl = finalDownloadUrl
                                 )
                             }
                             if (!uploadedUrl.isNullOrBlank()) {
@@ -495,19 +487,12 @@ fun DownloaderTabScreen(
                             }
                         }
 
-                        statusMessage = "Starting download via VideoDownloaderEngine..."
-                        val engineResult = withContext(Dispatchers.IO) {
-                            downloaderEngine.download(finalDownloadUrl)
-                        }
-                        val downloadId = enqueueDownloadManager(
-                            context = context,
-                            downloadUrl = finalDownloadUrl
+                        statusMessage = "Starting download..."
+                        val downloadId = VideoDownloaderEngine.enqueueDirectUrl(
+                            context,
+                            finalDownloadUrl
                         )
-                        statusMessage = if (downloadId != null) {
-                            "Queued ($downloadId) & Cloudinary ready: $finalDownloadUrl ($engineResult)"
-                        } else {
-                            "Engine result: $engineResult — URL: $finalDownloadUrl"
-                        }
+                        statusMessage = "Download queued ($downloadId): ${info.fileName}"
                     } catch (e: Exception) {
                         statusMessage = "Error: ${e.message ?: "Failed to process URL"}"
                     } finally {
@@ -585,26 +570,6 @@ private fun pushRemoteUrlToCloudinary(
     } finally {
         connection.disconnect()
     }
-}
-
-private fun enqueueDownloadManager(
-    context: Context,
-    downloadUrl: String
-): Long? {
-    val uri = Uri.parse(downloadUrl)
-    val scheme = uri.scheme?.lowercase()
-    if (scheme != "http" && scheme != "https") return null
-
-    val fileName = URLUtil.guessFileName(downloadUrl, null, null)
-        .ifBlank { "reelforge_media_${System.currentTimeMillis()}" }
-    val request = DownloadManager.Request(uri)
-        .setTitle(fileName)
-        .setDescription("ReelForge Cloudinary Downloader")
-        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-        .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-
-    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-    return dm?.enqueue(request)
 }
 
 private fun normalizeUrlInput(raw: String): String {
