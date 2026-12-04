@@ -1,6 +1,7 @@
 package com.example.reelforge
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.ViewGroup
@@ -9,6 +10,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -34,11 +36,13 @@ import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
@@ -58,7 +62,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -66,15 +72,41 @@ import com.example.videodownloader.OwnLinkAnalyzer
 import com.example.videodownloader.VideoDownloaderEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.DataOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.coroutines.resume
 
 private const val DEFAULT_HOME_URL = "https://www.google.com"
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+// Runs inside the open page and returns a JSON array (as a string) of media URLs it can see.
+private const val MEDIA_SCRAPE_JS = """
+(function() {
+  var urls = [];
+  function add(u) {
+    if (u && /^https?:/i.test(u) && urls.indexOf(u) < 0) urls.push(u);
+  }
+  var metas = document.querySelectorAll(
+    'meta[property="og:video"],meta[property="og:video:url"],' +
+    'meta[property="og:video:secure_url"],meta[name="twitter:player:stream"],' +
+    'meta[property="og:audio"]'
+  );
+  for (var i = 0; i < metas.length; i++) add(metas[i].content);
+  var media = document.querySelectorAll('video,video source,audio,audio source');
+  for (var j = 0; j < media.length; j++) {
+    add(media[j].currentSrc);
+    add(media[j].src);
+  }
+  return JSON.stringify(urls);
+})();
+"""
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -160,6 +192,7 @@ fun ReelForgeApp() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebBrowserWithDownloaderScreen(
@@ -167,6 +200,9 @@ fun WebBrowserWithDownloaderScreen(
     onUrlChanged: (String) -> Unit,
     onSendToDownloader: (String) -> Unit
 ) {
+    val appContext = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var addressInput by remember(currentUrl) { mutableStateOf(currentUrl) }
     var desktopMode by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
@@ -175,6 +211,13 @@ fun WebBrowserWithDownloaderScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    // In-place download analysis state (bottom sheet)
+    var sheetVisible by remember { mutableStateOf(false) }
+    var analysisRunning by remember { mutableStateOf(false) }
+    var analysisTitle by remember { mutableStateOf("Analysing") }
+    var analysisMessage by remember { mutableStateOf("") }
+    var analysisProgress by remember { mutableStateOf<Float?>(null) }
 
     val applyUserAgent: (WebView, Boolean) -> Unit = { wv, isDesktop ->
         val baseAgent = wv.settings.userAgentString
@@ -194,6 +237,41 @@ fun WebBrowserWithDownloaderScreen(
         addressInput = target
         onUrlChanged(target)
         webViewRef?.loadUrl(target)
+    }
+
+    val startPageDownload: () -> Unit = start@{
+        if (analysisRunning) return@start
+        val wv = webViewRef
+        val pageUrl = wv?.url?.takeIf { it.isNotBlank() } ?: normalizeUrlInput(addressInput)
+
+        Toast.makeText(
+            appContext,
+            "parsing...., please wait a few seconds....",
+            Toast.LENGTH_SHORT
+        ).show()
+        sheetVisible = true
+        analysisRunning = true
+        analysisTitle = "Analysing"
+        analysisMessage = "Looking for the video on this page..."
+        analysisProgress = null
+
+        scope.launch {
+            try {
+                val result = analyzeAndDownload(appContext, wv, pageUrl) { message, progress ->
+                    analysisMessage = message
+                    analysisProgress = progress
+                }
+                analysisTitle = "Done"
+                analysisMessage = result
+                analysisProgress = 1f
+            } catch (e: Exception) {
+                analysisTitle = "Could not download"
+                analysisMessage = e.message ?: "Failed to download from this page."
+                analysisProgress = 0f
+            } finally {
+                analysisRunning = false
+            }
+        }
     }
 
     BackHandler(enabled = canGoBack) {
@@ -280,12 +358,7 @@ fun WebBrowserWithDownloaderScreen(
                 }
             )
 
-            Button(
-                onClick = {
-                    val targetUrl = webViewRef?.url?.takeIf { it.isNotBlank() } ?: addressInput
-                    onSendToDownloader(targetUrl)
-                }
-            ) {
+            Button(onClick = startPageDownload, enabled = !analysisRunning) {
                 Icon(
                     imageVector = Icons.Default.Download,
                     contentDescription = null,
@@ -313,88 +386,193 @@ fun WebBrowserWithDownloaderScreen(
             HorizontalDivider()
         }
 
-        AndroidView(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
-            factory = { context ->
-                WebView(context).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.setSupportZoom(true)
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    applyUserAgent(this, desktopMode)
+                .weight(1f)
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    WebView(context).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.setSupportZoom(true)
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        applyUserAgent(this, desktopMode)
 
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean = false
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean = false
 
-                        override fun onPageStarted(
-                            view: WebView?,
-                            url: String?,
-                            favicon: Bitmap?
-                        ) {
-                            isLoading = true
-                            url?.let {
-                                addressInput = it
-                                onUrlChanged(it)
+                            override fun onPageStarted(
+                                view: WebView?,
+                                url: String?,
+                                favicon: Bitmap?
+                            ) {
+                                isLoading = true
+                                url?.let {
+                                    addressInput = it
+                                    onUrlChanged(it)
+                                }
+                                view?.let {
+                                    canGoBack = it.canGoBack()
+                                    canGoForward = it.canGoForward()
+                                }
                             }
-                            view?.let {
-                                canGoBack = it.canGoBack()
-                                canGoForward = it.canGoForward()
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                isLoading = false
+                                view?.title?.takeIf { it.isNotBlank() }?.let { pageTitle = it }
+                                url?.let {
+                                    addressInput = it
+                                    onUrlChanged(it)
+                                }
+                                view?.let {
+                                    canGoBack = it.canGoBack()
+                                    canGoForward = it.canGoForward()
+                                }
                             }
                         }
 
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            isLoading = false
-                            view?.title?.takeIf { it.isNotBlank() }?.let { pageTitle = it }
-                            url?.let {
-                                addressInput = it
-                                onUrlChanged(it)
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                loadProgress = newProgress
+                                isLoading = newProgress in 1..99
                             }
-                            view?.let {
-                                canGoBack = it.canGoBack()
-                                canGoForward = it.canGoForward()
+
+                            override fun onReceivedTitle(view: WebView?, title: String?) {
+                                title?.takeIf { it.isNotBlank() }?.let { pageTitle = it }
                             }
                         }
+
+                        setDownloadListener(DownloadListener { url, _, _, _, _ ->
+                            if (!url.isNullOrBlank()) {
+                                onSendToDownloader(url)
+                            }
+                        })
+
+                        webViewRef = this
+                        loadUrl(currentUrl)
                     }
-
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            loadProgress = newProgress
-                            isLoading = newProgress in 1..99
-                        }
-
-                        override fun onReceivedTitle(view: WebView?, title: String?) {
-                            title?.takeIf { it.isNotBlank() }?.let { pageTitle = it }
-                        }
-                    }
-
-                    setDownloadListener(DownloadListener { url, _, _, _, _ ->
-                        if (!url.isNullOrBlank()) {
-                            onSendToDownloader(url)
-                        }
-                    })
-
-                    webViewRef = this
-                    loadUrl(currentUrl)
+                },
+                update = { wv ->
+                    webViewRef = wv
+                    applyUserAgent(wv, desktopMode)
                 }
-            },
-            update = { wv ->
-                webViewRef = wv
-                applyUserAgent(wv, desktopMode)
+            )
+
+            FloatingActionButton(
+                onClick = startPageDownload,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+                containerColor = Color(0xFFB71C1C),
+                contentColor = Color.White
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Download,
+                    contentDescription = "Download this page"
+                )
             }
-        )
+        }
+    }
+
+    if (sheetVisible) {
+        ModalBottomSheet(onDismissRequest = { sheetVisible = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = analysisTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    textAlign = TextAlign.Center
+                )
+                val progressValue = analysisProgress
+                if (analysisRunning && progressValue == null) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(
+                        progress = { (progressValue ?: 0f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Text(
+                    text = analysisMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
     }
 }
+
+/**
+ * Analyses the open page and downloads its media to the phone:
+ * 1) the URL itself is a direct file, 2) a video/audio URL is found inside the page,
+ * 3) yt-dlp fallback for supported sites.
+ * Returns a success message, or throws with a readable reason.
+ */
+private suspend fun analyzeAndDownload(
+    context: Context,
+    webView: WebView?,
+    pageUrl: String,
+    onStatus: (String, Float?) -> Unit
+): String {
+    onStatus("Checking the link...", null)
+    val direct = withContext(Dispatchers.IO) { OwnLinkAnalyzer.inspect(pageUrl) }
+    if (direct != null) {
+        val id = VideoDownloaderEngine.enqueueDirectUrl(context, direct.finalUrl)
+        return "Download started (ID $id): ${direct.fileName}\nSaved in your phone's AllDownloader folder. Check the notification bar."
+    }
+
+    if (webView != null) {
+        onStatus("Reading the page for video links...", null)
+        val candidates = withContext(Dispatchers.Main) { scrapeMediaUrls(webView) }
+        for (candidate in candidates.take(6)) {
+            val info = withContext(Dispatchers.IO) { OwnLinkAnalyzer.inspect(candidate) } ?: continue
+            val id = VideoDownloaderEngine.enqueueDirectUrl(context, info.finalUrl)
+            return "Download started (ID $id): ${info.fileName}\nSaved in your phone's AllDownloader folder. Check the notification bar."
+        }
+    }
+
+    onStatus("Trying the site extractor...", 0f)
+    val receipt = VideoDownloaderEngine.downloadWithPythonWorker(context, pageUrl) { value, _, line ->
+        onStatus(if (line.isNotBlank()) line.take(120) else "Downloading...", value.coerceIn(0f, 1f))
+    }
+    return "Download complete!\n${receipt.fileName}\nSaved in ${receipt.savedLocation}"
+}
+
+private suspend fun scrapeMediaUrls(webView: WebView): List<String> =
+    suspendCancellableCoroutine { cont ->
+        webView.evaluateJavascript(MEDIA_SCRAPE_JS) { raw ->
+            val urls = try {
+                val text = JSONTokener(raw ?: "null").nextValue() as? String
+                if (text.isNullOrBlank()) {
+                    emptyList()
+                } else {
+                    val array = JSONArray(text)
+                    (0 until array.length()).map { array.getString(it) }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (cont.isActive) cont.resume(urls)
+        }
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -471,7 +649,6 @@ fun DownloaderTabScreen(
                         }
 
                         if (info != null) {
-                            // Direct file link -> Android DownloadManager
                             var finalDownloadUrl = info.finalUrl
 
                             if (cloudName.isNotBlank() && uploadPreset.isNotBlank()) {
@@ -495,7 +672,6 @@ fun DownloaderTabScreen(
                             statusMessage = "Download started (ID $downloadId): ${info.fileName}. " +
                                 "Check the notification bar; it saves in your phone's Downloads/Movies/Music > AllDownloader folder."
                         } else {
-                            // Normal web page link -> yt-dlp finds the media and saves it to the phone
                             statusMessage = "Searching for downloadable media on this page..."
                             val receipt = VideoDownloaderEngine.downloadWithPythonWorker(
                                 context,
